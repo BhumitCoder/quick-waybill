@@ -14,3 +14,6 @@ src/lib/orderStore/orderRepo.ts
 src/lib/orderStore/orderSync.ts
 src/lib/orderStore/backendSwitch.ts
 src/lib/orderStore/idbPersistence.ts
+
+# Shared with excel-report-manager/src/lib/auth — kept identical there
+src/lib/auth/permissions.ts

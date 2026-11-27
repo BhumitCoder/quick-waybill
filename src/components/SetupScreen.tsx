@@ -13,6 +13,7 @@ import {
   SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { InstallPrompt } from "./InstallPrompt";
+import { SignOutButton } from "@/components/LoginScreen";
 import { useTheme } from "@/hooks/useTheme";
 import { useBackgroundPrefetch, refreshAllFiles, isFailedPath } from "@/hooks/useBackgroundPrefetch";
 import {
@@ -156,6 +157,7 @@ export function SetupScreen({ onStart }: { onStart: (s: SetupSelection) => void 
           {isDark ? <Sun className="h-[18px] w-[18px]" /> : <Moon className="h-[18px] w-[18px]" />}
         </Button>
         <InstallPrompt />
+        <SignOutButton />
       </header>
 
       {/* ── Background prefetch progress banner ── */}

@@ -1,6 +1,7 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getFirestore, connectFirestoreEmulator, collection } from "firebase/firestore";
 import { getStorage } from "firebase/storage";
+import { getAuth, connectAuthEmulator } from "firebase/auth";
 
 // VITE_APP_ENV=test (set only on the test deployment) moves the app onto an empty
 // copy of its data: the zaiko-reports-test database and the zaiko-wholesale-test
@@ -8,7 +9,7 @@ import { getStorage } from "firebase/storage";
 // Must match excel-report-manager's src/lib/firebase.ts.
 export const isTestEnv = import.meta.env.VITE_APP_ENV === "test";
 
-const firebaseConfig = {
+export const firebaseConfig = {
   apiKey: "AIzaSyDsdTCK3XOodXcuC1TWHAmxLAETDYv7AjE",
   authDomain: "zaiko-wholesale.firebaseapp.com",
   projectId: "zaiko-wholesale",
@@ -34,6 +35,19 @@ if (emulatorHost) {
   }
 }
 export const storage = getStorage(app);
+
+// Sign-in: the same users as the report panel (Firebase Authentication, email + password;
+// user-ID logins use an internal email — see src/lib/auth/permissions.ts).
+export const auth = getAuth(app);
+if (emulatorHost) {
+  try {
+    connectAuthEmulator(auth, `http://${import.meta.env.VITE_AUTH_EMULATOR || "127.0.0.1:9099"}`, {
+      disableWarnings: true,
+    });
+  } catch {
+    /* already connected */
+  }
+}
 export const companiesCollection = collection(db, "companies");
 export const manifestsCollection = collection(db, "manifests");
 export const returnsCollection = collection(db, "returns");
