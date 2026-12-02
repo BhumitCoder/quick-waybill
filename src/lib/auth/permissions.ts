@@ -7,8 +7,8 @@
  * page ticked, staff with none). "AWB scanner app" is a tick like any page.
  *
  * Login: by email, or by a user ID. A user ID is turned into an internal email
- * address for Firebase (different for the live and the test site), so the same
- * ID can exist on both sites.
+ * address for Firebase — the same on the live and the test site, because both
+ * sites share one list of logins (client, 2026-12-02).
  */
 
 export type Role = 'owner' | 'manager' | 'staff';
@@ -123,8 +123,10 @@ export function homePath(user: Pick<AppUser, 'role' | 'pages' | 'active'> | null
 
 // ── Login IDs ────────────────────────────────────────────────────────────────
 
-/** The internal email domain for user-ID logins, separate for the live and the test site. */
-export const userIdDomain = (isTestEnv: boolean) => (isTestEnv ? 'test-users.zaiko-panel.app' : 'users.zaiko-panel.app');
+/** The internal email domain for user-ID logins — one for both sites, which share their logins. */
+export const USER_ID_DOMAIN = 'users.zaiko-panel.app';
+/** Kept for callers that pass the site; both sites use the same domain. */
+export const userIdDomain = (_isTestEnv?: boolean) => USER_ID_DOMAIN;
 
 const USER_ID_RE = /^[a-z0-9][a-z0-9._-]{2,29}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
@@ -134,18 +136,18 @@ export type LoginIdCheck =
   | { ok: false; error: string };
 
 /** What the person typed → how Firebase knows them. */
-export function resolveLoginId(raw: string, isTestEnv: boolean): LoginIdCheck {
+export function resolveLoginId(raw: string, _isTestEnv?: boolean): LoginIdCheck {
   const v = String(raw || '').trim().toLowerCase();
   if (!v) return { ok: false, error: 'Enter an email or a user ID.' };
   if (v.includes('@')) {
     if (!EMAIL_RE.test(v)) return { ok: false, error: 'That email address does not look right.' };
-    if (v.endsWith('@' + userIdDomain(false)) || v.endsWith('@' + userIdDomain(true))) return { ok: false, error: 'Use the user ID itself, without the @ part.' };
+    if (v.endsWith('@' + USER_ID_DOMAIN) || v.endsWith('@test-users.zaiko-panel.app')) return { ok: false, error: 'Use the user ID itself, without the @ part.' };
     return { ok: true, loginId: v, loginType: 'email', authEmail: v };
   }
   if (!USER_ID_RE.test(v)) {
     return { ok: false, error: 'A user ID is 3–30 characters: letters, numbers, dot, dash or underscore, starting with a letter or number.' };
   }
-  return { ok: true, loginId: v, loginType: 'userId', authEmail: `${v}@${userIdDomain(isTestEnv)}` };
+  return { ok: true, loginId: v, loginType: 'userId', authEmail: `${v}@${USER_ID_DOMAIN}` };
 }
 
 // ── Passwords ────────────────────────────────────────────────────────────────
