@@ -50,6 +50,7 @@ export const PAGES: PageDef[] = [
   { key: 'returns', label: 'Returns', group: 'Main', paths: ['/returns'] },
   { key: 'upload', label: 'Upload Data', group: 'Main', paths: ['/upload'] },
   { key: 'sku', label: 'SKU', group: 'Main', paths: ['/sku'] },
+  { key: 'sku-map', label: 'SKU Map', group: 'Main', paths: ['/sku-map'] },
   { key: 'manifests', label: 'Manifests', group: 'Main', paths: ['/manifests'] },
   { key: 'courier-templates', label: 'Courier Templates', group: 'Main', paths: ['/courier-templates'] },
   { key: 'downloads', label: 'Downloads', group: 'Main', paths: ['/downloads'] },
