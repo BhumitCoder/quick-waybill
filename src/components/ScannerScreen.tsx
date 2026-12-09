@@ -1,27 +1,21 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   ArrowLeft, CheckCircle2, XCircle, AlertTriangle,
-  Loader2, RefreshCw, CloudUpload, Zap, Hash, Flashlight, FlashlightOff, Send, Lock,
-  ThumbsUp, PackageX, Bug, Copy, X, Camera, CameraOff, ScanBarcode,
+  Loader2, CloudUpload, Zap, Hash, Flashlight, FlashlightOff, Send, Lock,
+  ThumbsUp, PackageX, Bug, Copy, X, Camera, CameraOff, ScanBarcode, WifiOff,
 } from "lucide-react";
 import { getDebugLog, subscribeDebugLog, type LogEntry } from "@/lib/debugLog";
-import { getDocs, query, where, doc, runTransaction } from "firebase/firestore";
+import { doc, runTransaction } from "firebase/firestore";
 import { useScanner } from "@/hooks/useScanner";
 import { useHardwareScanner } from "@/hooks/useHardwareScanner";
 import { HardwareScanBuffer, SCAN_TIMING } from "@/lib/hardwareScanBuffer";
 import { readScanInput, writeScanInput, type ScanInput } from "@/lib/scanInput";
-import {
-  findRowByAwb, getField, masterPath, readMasterRows, resolveCanonicalAwb,
-  setField, writeMasterRows, writeMasterRowsWithLock, normalize, type MasterRow,
-} from "@/lib/masterService";
 import { beep, errorBeep, vibrate, unlockAudio } from "@/lib/scanner";
 import { visibleRange } from "@/lib/visibleRange";
-import { getOrdersBackend } from "@/lib/orderStore/backendSwitch";
-import { idbDelete } from "@/lib/idbCache";
+import { applyScans, findScan, recheckServer, useServerLink, type ScanMatch } from "@/lib/scanApi";
 import type { SetupSelection } from "./SetupScreen";
-import { invalidate, markScanned, setMaster, store, updateRow, useAppDispatch, useAppSelector } from "@/store";
-import { db, manifestsCollection, returnsCollection } from "@/lib/firebase";
+import { db, returnsCollection } from "@/lib/firebase";
 
 type ScanResult = {
   id: string; awb: string; timestamp: Date; success: boolean;
@@ -30,25 +24,29 @@ type ScanResult = {
   error?: string;
 };
 
+/** A scan waiting to be saved on the server. */
+type QueuedScan = {
+  id: string; companyId: string; platformId: string;
+  /** For messages: what the person scanned, and the order's AWB. */
+  code: string; awb: string;
+  returnCondition?: "good" | "damaged";
+};
+
 // Deterministic key so the same AWB can never produce two return documents — Firestore has
 // no unique-constraint mechanism, so the document ID is the only thing that can enforce
 // "one AWB, one return" across two scanning sessions (or this app and the report panel).
 const returnDocKey = (awb: string) => awb.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
-
-// The check-digit / edge-trim leniency in findRowByAwb exists only for Amazon's
-// return-label barcodes — gate it on platform name so every other courier keeps
-// strict exact-AWB matching. In this system, Amazon-carried returns are filed
-// under the "SHIPEASO" platform (verified against production data: SHIPEASO rows
-// carry "Delivery Partner"/"Carrier Name" = "Amazon") rather than a platform
-// literally named "Amazon" — match both so this doesn't silently regress if a
-// platform is ever named "Amazon" directly.
-const isAmazonPlatform = (name: string | undefined) => /amazon|shipeaso/i.test(name ?? "");
 
 // The scan log keeps every scan of the session but only draws the rows on
 // screen, so scan 5,000 costs the same as scan 1. Rows have a fixed height.
 const LOG_ROW_HEIGHT = 50;
 const LOG_ROW_GAP = 6;
 const LOG_ROW_PITCH = LOG_ROW_HEIGHT + LOG_ROW_GAP;
+
+// Saving: scans are sent to the server in batches shortly after they are made
+const SAVE_DELAY_MS = 700;
+const SAVE_RETRY_MS = 8_000;
+const SAVE_BATCH = 200;
 
 class ReturnAlreadyLockedError extends Error {
   condition: "good" | "bad";
@@ -73,82 +71,26 @@ const STATUS_COLOR: Record<string, { bg: string; text: string; glow: string }> =
   future:     { bg: "bg-indigo-500/20",  text: "text-indigo-300",  glow: "#6366f1" },
 };
 
+/**
+ * Each scan asks the office server which order the code belongs to (one small
+ * request, no orders on the phone) and beeps on its answer; the status change
+ * is queued and saved on the server in batches, under the same platform lock
+ * the report panel uses. See src/lib/scanApi.ts.
+ */
 export function ScannerScreen({ selection, onExit }: { selection: SetupSelection; onExit: () => void }) {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const dispatch = useAppDispatch();
+  const server = useServerLink();
 
-  // Single-platform mode path (empty string when scanAll)
-  const path = useMemo(() =>
-    selection.scanAll ? '' : masterPath(selection.company!.id, selection.platform!.id),
-  [selection]);
-  const cacheEntry = useAppSelector((s) => path ? s.master.cache[path] : undefined);
-  const rowsRef = useRef<MasterRow[] | null>(!selection.scanAll && cacheEntry?.rows ? [...cacheEntry.rows] : null);
-  const scannedRef = useRef<Set<string>>(new Set(!selection.scanAll ? (cacheEntry?.scannedAwbs ?? []) : []));
+  // Codes (and their orders' AWBs) already scanned this session, and codes being looked up now
+  const scannedRef = useRef<Set<string>>(new Set());
+  const lookingUpRef = useRef<Set<string>>(new Set());
 
   // Prevent the same barcode firing repeatedly while it stays in camera view
   const SCAN_COOLDOWN_MS = 2500;
   const lastDecodedRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
 
-  // Debounced upload — accumulate dirty paths, flush once after DEBOUNCE_MS of silence
-  const DEBOUNCE_MS = 3000;
-  // A save that failed keeps its scans queued and retries after this long
-  const UPLOAD_RETRY_MS = 10_000;
-  const dirtyPathsRef = useRef<Set<string>>(new Set());
-  const uploadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Tracks exactly which rows THIS user changed (path → awb → updated row)
-  // Used for merge-on-upload so we don't overwrite concurrent changes from other users
-  const pendingRowsRef = useRef<Map<string, Map<string, MasterRow>>>(new Map());
-  // Serializes flushes: a flush that starts while another is mid-write would
-  // read a base file missing the in-flight changes and overwrite them.
-  const uploadChainRef = useRef<Promise<void>>(Promise.resolve());
+  const [collision, setCollision] = useState<{ code: string; matches: ScanMatch[] } | null>(null);
 
-  // Scan-all mode: map of path → { company, platform, rows }
-  type MasterEntry = { company: NonNullable<typeof selection.company>; platform: NonNullable<typeof selection.platform>; rows: MasterRow[] };
-
-  // Pre-populate allMastersRef synchronously from Redux on mount — avoids any loading flash
-  const allMastersRef = useRef<Map<string, MasterEntry>>((() => {
-    const map = new Map<string, MasterEntry>();
-    if (selection.scanAll) {
-      const c = store.getState().master.cache;
-      (selection.allCompanies ?? []).forEach(company => {
-        company.platforms.forEach(platform => {
-          const p = masterPath(company.id, platform.id);
-          if (c[p]) map.set(p, { company, platform, rows: [...c[p].rows] });
-        });
-      });
-    }
-    return map;
-  })());
-
-  // Compute initial scanAllStatus and loadingMaster from cache at mount time
-  const [scanAllStatus, setScanAllStatus] = useState<{ total: number; loaded: number } | null>(() => {
-    if (!selection.scanAll) return null;
-    const allPaths = (selection.allCompanies ?? []).flatMap(c =>
-      c.platforms.map(p => masterPath(c.id, p.id))
-    );
-    const c = store.getState().master.cache;
-    return { total: allPaths.length, loaded: allPaths.filter(p => !!c[p]).length };
-  });
-
-  const [collision, setCollision] = useState<{
-    awb: string;
-    candidates: Array<{ path: string; entry: MasterEntry; index: number }>;
-  } | null>(null);
-
-  const [loadingMaster, setLoadingMaster] = useState(() => {
-    if (selection.scanAll) {
-      const allPaths = (selection.allCompanies ?? []).flatMap(c =>
-        c.platforms.map(p => masterPath(c.id, p.id))
-      );
-      const c = store.getState().master.cache;
-      // Only show loading if there are files not yet cached — matches the
-      // uncached filter below, which now always retries a previously-failed
-      // path rather than trusting a possibly-stale permanent blacklist.
-      return allPaths.some(p => !c[p]);
-    }
-    return !cacheEntry;
-  });
-  const [masterError, setMasterError] = useState<string | null>(null);
   // The scan log keeps every scan of the session. It used to keep only the
   // latest 200 — older entries dropped off and the counters (counted from the
   // log) stopped at 200, even though every scan after that was still saved.
@@ -156,16 +98,15 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
   const [counts, setCounts] = useState({ ok: 0, fail: 0, warn: 0 });
   const resultSeqRef = useRef(0);
   const [uploading, setUploading] = useState(false);
-  const [pendingUpload, setPendingUpload] = useState(false);
+  const [pendingCount, setPendingCount] = useState(0);
   const [exiting, setExiting] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
   const [lastScan, setLastScan] = useState<ScanResult | null>(null);
   const [flashType, setFlashType] = useState<"success" | "error" | null>(null);
   const [pickupConflict, setPickupConflict] = useState<{ awb: string; company: string; platform: string } | null>(null);
   const [returnLockConflict, setReturnLockConflict] = useState<{ awb: string; condition: 'good' | 'bad' } | null>(null);
 
   // On-screen debug log viewer — lets a phone user see exactly what the app
-  // logged (fetch/parse/match steps) without needing devtools or USB debugging.
+  // logged (server answers and timings) without needing devtools or USB debugging.
   const [showLogs, setShowLogs] = useState(false);
   const [logEntries, setLogEntries] = useState<LogEntry[]>(() => getDebugLog());
   useEffect(() => subscribeDebugLog(setLogEntries), []);
@@ -174,200 +115,6 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
   // scanning 1000s of orders a day made a per-scan Good/Damaged prompt impractically slow.
   const needsConditionChoice = selection.status.toLowerCase() === 'returned';
   const [sessionReturnCondition, setSessionReturnCondition] = useState<'good' | 'damaged' | null>(null);
-
-  // AWBs belonging to locked manifests — loaded once on mount, checked per-scan
-  const lockedAwbsRef = useRef<Set<string>>(new Set());
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const snap = await getDocs(query(manifestsCollection, where("locked", "==", true)));
-        if (cancelled) return;
-        const awbs = new Set<string>();
-        snap.docs.forEach(d => ((d.data().awbList ?? []) as string[]).forEach(a => awbs.add(a)));
-        lockedAwbsRef.current = awbs;
-      } catch { /* best-effort: if Firestore fails, no lock enforcement */ }
-    })();
-    return () => { cancelled = true; };
-  }, []);
-
-  // AWBs already scanned + marked good/bad — locked, no further status changes allowed from the scanner
-  const lockedReturnAwbsRef = useRef<Map<string, 'good' | 'bad'>>(new Map());
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const snap = await getDocs(query(returnsCollection, where("locked", "==", true)));
-        if (cancelled) return;
-        const map = new Map<string, 'good' | 'bad'>();
-        snap.docs.forEach(d => {
-          const data = d.data() as { awb?: string; condition?: 'good' | 'bad' };
-          if (data.awb) map.set(data.awb.toLowerCase(), data.condition === 'good' ? 'good' : 'bad');
-        });
-        lockedReturnAwbsRef.current = map;
-      } catch { /* best-effort: if Firestore fails, no lock enforcement */ }
-    })();
-    return () => { cancelled = true; };
-  }, []);
-
-  // Single-platform load
-  useEffect(() => {
-    if (selection.scanAll) return;
-    if (cacheEntry) {
-      // Already in Redux (loaded by background prefetch or a previous scan) — instant
-      rowsRef.current = [...cacheEntry.rows];
-      scannedRef.current = new Set(cacheEntry.scannedAwbs);
-      setLoadingMaster(false);
-      return;
-    }
-    // Not yet cached — load it (only happens if user got here faster than background prefetch)
-    let cancelled = false;
-    (async () => {
-      setLoadingMaster(true);
-      try {
-        const rows = await readMasterRows(path);
-        if (cancelled) return;
-        rowsRef.current = rows;
-        dispatch(setMaster({ path, rows }));
-      } catch (e) {
-        if (cancelled) return;
-        const msg = (e as Error).message;
-        setMasterError(msg.includes("object-not-found") ? "No master file found" : msg);
-      } finally {
-        if (!cancelled) setLoadingMaster(false);
-      }
-    })();
-    return () => { cancelled = true; };
-  // Include !!cacheEntry so if background prefetch finishes after scanner opens it cancels the fetch
-  }, [path, selection.scanAll, !!cacheEntry]);
-
-  // Scan-all: load every company × platform master file in parallel
-  useEffect(() => {
-    if (!selection.scanAll) return;
-    const entries = (selection.allCompanies ?? []).flatMap(c =>
-      c.platforms.map(p => ({ company: c, platform: p, path: masterPath(c.id, p.id) }))
-    );
-
-    // Separate cached from uncached — only fetch what's actually missing.
-    // Deliberately does NOT consult isFailedPath here: that flag is meant for
-    // genuinely-missing files (404), but a transient failure (network blip, a
-    // large file's worker parse struggling under mobile memory pressure) used
-    // to get blacklisted identically and permanently — silently excluding a
-    // real, existing platform from every future scan on that device forever.
-    // One extra round-trip for a truly-missing file per app open is cheap;
-    // silently losing a real platform's data is not.
-    const currentCache = store.getState().master.cache;
-    const uncached = entries.filter(({ path: p }) => !currentCache[p]);
-
-    // Populate allMastersRef from cache for everything already loaded
-    entries.forEach(({ company, platform, path: p }) => {
-      if (currentCache[p] && !allMastersRef.current.has(p)) {
-        allMastersRef.current.set(p, { company, platform, rows: [...currentCache[p].rows] });
-      }
-    });
-
-    if (uncached.length === 0) {
-      // Everything already in cache — open scanner instantly
-      setScanAllStatus({ total: entries.length, loaded: entries.length });
-      setLoadingMaster(false);
-      return;
-    }
-
-    // Only fetch the files that are genuinely missing
-    const alreadyLoaded = entries.length - uncached.length;
-    setScanAllStatus({ total: entries.length, loaded: alreadyLoaded });
-    setLoadingMaster(true);
-    let cancelled = false;
-    let done = alreadyLoaded;
-    const loadFailures: Array<{ platform: string; error: string }> = [];
-    Promise.all(uncached.map(async ({ company, platform, path: p }) => {
-      try {
-        const rows = await readMasterRows(p);
-        if (!cancelled) {
-          allMastersRef.current.set(p, { company, platform, rows });
-          dispatch(setMaster({ path: p, rows }));
-        }
-      } catch (e) {
-        // A platform simply having no master file uploaded yet (404) is normal,
-        // not a failure — don't alarm the user over it. Anything else (timeout,
-        // a large file failing to parse on a phone) is a real problem the old
-        // silent catch would have hidden entirely, so that still gets surfaced.
-        const code = (e as { code?: string })?.code;
-        if (!cancelled && code !== "storage/object-not-found") {
-          loadFailures.push({ platform: platform.name, error: (e as Error).message });
-        }
-      }
-      done++;
-      if (!cancelled) setScanAllStatus({ total: entries.length, loaded: done });
-    })).finally(() => {
-      if (cancelled) return;
-      setLoadingMaster(false);
-      if (loadFailures.length) {
-        console.warn("[master] failed to load:", loadFailures);
-        toast.error(`${loadFailures.length} platform file(s) failed to load`, {
-          description: loadFailures.map(f => f.platform).join(", "),
-        });
-      }
-    });
-    return () => { cancelled = true; };
-  }, [selection.scanAll, (selection.allCompanies ?? []).length, dispatch]);
-
-  const handleRefresh = useCallback(async () => {
-    setRefreshing(true); setMasterError(null);
-    if (selection.scanAll) {
-      allMastersRef.current.clear();
-      const entries = (selection.allCompanies ?? []).flatMap(c =>
-        c.platforms.map(p => ({ company: c, platform: p, path: masterPath(c.id, p.id) }))
-      );
-      setScanAllStatus({ total: entries.length, loaded: 0 });
-      setLoadingMaster(true);
-      let done = 0;
-      const loadFailures: Array<{ platform: string; error: string }> = [];
-      await Promise.all(entries.map(async ({ company, platform, path: p }) => {
-        dispatch(invalidate({ path: p }));
-        await idbDelete(p);
-        try {
-          // idbDelete just above already guarantees this is a real network fetch —
-          // don't pass fresh:true, or the result won't be cached for next time.
-          const rows = await readMasterRows(p);
-          allMastersRef.current.set(p, { company, platform, rows });
-          dispatch(setMaster({ path: p, rows }));
-        } catch (e) {
-          // See the initial-load effect above — a platform with no master file
-          // uploaded yet (404) is normal, not worth alarming the user over.
-          const code = (e as { code?: string })?.code;
-          if (code !== "storage/object-not-found") {
-            loadFailures.push({ platform: platform.name, error: (e as Error).message });
-          }
-        }
-        done++;
-        setScanAllStatus(prev => prev ? { ...prev, loaded: done } : null);
-      }));
-      setLoadingMaster(false);
-      scannedRef.current = new Set();
-      if (loadFailures.length) {
-        console.warn("[master] refresh failed for:", loadFailures);
-        toast.error(`${loadFailures.length} platform file(s) failed to reload`, {
-          description: loadFailures.map(f => f.platform).join(", "),
-        });
-      } else {
-        toast.success("All master files reloaded");
-      }
-      setRefreshing(false);
-      return;
-    }
-    try {
-      dispatch(invalidate({ path }));
-      await idbDelete(path);
-      const rows = await readMasterRows(path);
-      rowsRef.current = rows;
-      scannedRef.current = new Set();
-      dispatch(setMaster({ path, rows }));
-      toast.success("Master file reloaded");
-    } catch (e) {
-      setMasterError((e as Error).message);
-    } finally { setRefreshing(false); }
-  }, [dispatch, path, selection.scanAll, selection.allCompanies]);
 
   const recordResult = useCallback((scan: ScanResult) => {
     // Unique key even when the same AWB is logged twice in the same millisecond
@@ -382,227 +129,201 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
     setTimeout(() => setFlashType(null), 400);
   }, []);
 
-  // Flush all dirty paths to Storage in one pass.
-  // Re-reads the file before writing so concurrent scans from other users are preserved.
-  const doUpload = useCallback(async () => {
-    if (uploadTimerRef.current) { clearTimeout(uploadTimerRef.current); uploadTimerRef.current = null; }
-    const run = async () => {
-      // Drain inside the chained run — draining while a previous flush is still
-      // writing would merge these changes onto a base that predates that write
-      const paths = [...dirtyPathsRef.current];
-      dirtyPathsRef.current.clear();
-      if (!paths.length) return;
-      setPendingUpload(false);
+  // ── Saving queue ──────────────────────────────────────────────────────────
+  const queueRef = useRef<QueuedScan[]>([]);
+  // Lookups and return records still running: Done waits for them before checking the queue
+  const inFlightRef = useRef<Set<Promise<unknown>>>(new Set());
+  const track = useCallback(<T,>(p: Promise<T>): Promise<T> => {
+    inFlightRef.current.add(p);
+    const done = () => { inFlightRef.current.delete(p); };
+    p.then(done, done);
+    return p;
+  }, []);
+  const savingRef = useRef<Promise<void> | null>(null);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /** A scan that beeped OK but the server refused to save: say so, and stop counting it as done. */
+  const markUnsaved = useCallback((item: QueuedScan, why: string) => {
+    scannedRef.current.delete(item.code.toLowerCase());
+    if (item.awb) scannedRef.current.delete(item.awb.toLowerCase());
+    errorBeep(); vibrate(30);
+    setCounts((c) => ({ ...c, ok: Math.max(0, c.ok - 1) }));
+    recordResult({ id: `${Date.now()}-${item.code}`, awb: item.awb || item.code, timestamp: new Date(), success: false, error: `Not saved — ${why}` });
+    toast.error("Scan not saved", { description: `${item.awb || item.code}: ${why}` });
+  }, [recordResult]);
+
+  /** Send every queued scan to the server, in batches. Returns when the queue is empty or a batch failed. */
+  const saveQueued = useCallback((): Promise<void> => {
+    if (saveTimerRef.current) { clearTimeout(saveTimerRef.current); saveTimerRef.current = null; }
+    if (savingRef.current) return savingRef.current;
+    const run = (async () => {
+      let failed = false;
       setUploading(true);
       try {
-        await Promise.all(paths.map(async (p) => {
-          // Drain our pending changes for this path before the async work
-          const ourChanges = new Map(pendingRowsRef.current.get(p) ?? []);
-          pendingRowsRef.current.delete(p);
-          if (!ourChanges.size) return;
-
+        while (queueRef.current.length) {
+          // One batch = the next scans with the same return condition (it can change mid-session)
+          const first = queueRef.current[0];
+          let n = 0;
+          while (n < queueRef.current.length && n < SAVE_BATCH && queueRef.current[n].returnCondition === first.returnCondition) n++;
+          const batch = queueRef.current.slice(0, n);
+          const t0 = performance.now();
           try {
-            // Holds this file's write lock (shared with the report app) for the
-            // whole read+merge+write cycle, so a concurrent write from the report
-            // app (or another scan session) can't land in between and get
-            // silently overwritten — see writeMasterRowsWithLock.
-            const { finalRows } = await writeMasterRowsWithLock(p, (freshRows) => {
-              const merged = freshRows.slice();
-              for (const [awb, updatedRow] of ourChanges) {
-                const idx = findRowByAwb(merged, awb);
-                if (idx !== -1) merged[idx] = updatedRow;
-              }
-              return merged;
+            const res = await applyScans({
+              status: selection.status,
+              returnCondition: first.returnCondition,
+              returnScan: needsConditionChoice,
+              orders: batch.map(({ id, companyId, platformId }) => ({ id, companyId, platformId })),
             });
-
-            // Sync our local copy so subsequent in-session scans see merged state
-            if (selection.scanAll) {
-              const entry = allMastersRef.current.get(p);
-              if (entry) entry.rows = finalRows;
-            } else {
-              rowsRef.current = finalRows;
+            console.info(`[scan] saved ${batch.length}: ${res.updated} updated, ${res.unchanged} unchanged in ${Math.round(performance.now() - t0)} ms`);
+            // New scans are only ever added at the end, so the batch is still at the front
+            queueRef.current.splice(0, batch.length);
+            setPendingCount(queueRef.current.length);
+            const skipped = new Map(res.skippedIds.map((s) => [s.id, s.why]));
+            const missing = new Set(res.notFound);
+            for (const item of batch) {
+              const why = skipped.get(item.id);
+              if (why === "manifest") markUnsaved(item, "its manifest is locked");
+              else if (why === "return") markUnsaved(item, "already returned and locked");
+              else if (missing.has(item.id)) markUnsaved(item, "the order no longer exists");
             }
-          } catch (err) {
-            // The file is gone — its platform/company was deleted in the report
-            // panel. Writing our local snapshot back would resurrect every
-            // deleted order, so drop the changes and say so instead.
-            if ((err as { code?: string })?.code === "storage/object-not-found") {
-              throw new Error("This platform was deleted in the report panel — scans for it were not saved.");
-            }
-            try {
-              // Orders in Firestore, or saving paused while they are being
-              // moved: never fall back to a whole-file write
-              if ((await getOrdersBackend()) !== "files") throw err;
-              // Lock/read failed entirely — fall back to writing our local snapshot
-              // (already carries our changes, applyUpdate applied them optimistically)
-              // rather than losing them outright. Best-effort, unprotected by the lock.
-              const fallback = selection.scanAll ? allMastersRef.current.get(p)?.rows : rowsRef.current;
-              if (fallback) await writeMasterRows(p, fallback);
-            } catch (finalErr) {
-              // Not saved — put the scans back in the queue (unless a newer scan
-              // of the same order is already queued) so the retry saves them
-              const queued = pendingRowsRef.current.get(p) ?? new Map<string, MasterRow>();
-              for (const [awb, row] of ourChanges) if (!queued.has(awb)) queued.set(awb, row);
-              pendingRowsRef.current.set(p, queued);
-              dirtyPathsRef.current.add(p);
-              throw finalErr;
-            }
+          } catch (e) {
+            failed = true;
+            console.warn(`[scan] save failed (${batch.length} waiting):`, (e as Error).message);
+            toast.error("Not saved yet — retrying automatically", { description: (e as Error).message, id: "save-retry" });
+            break;
           }
-        }));
-      } catch (e) {
-        const retrying = dirtyPathsRef.current.size > 0;
-        toast.error(retrying ? "Not saved yet — retrying automatically" : "Upload failed", { description: (e as Error).message });
+        }
       } finally {
         setUploading(false);
-        if (dirtyPathsRef.current.size > 0) {
-          setPendingUpload(true);
-          if (uploadTimerRef.current) clearTimeout(uploadTimerRef.current);
-          uploadTimerRef.current = setTimeout(() => void doUploadRef.current(), UPLOAD_RETRY_MS);
+        savingRef.current = null;
+        if (queueRef.current.length) {
+          if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = setTimeout(() => void saveQueuedRef.current(), failed ? SAVE_RETRY_MS : SAVE_DELAY_MS);
         }
       }
-    };
-    const chained = uploadChainRef.current.then(run);
-    // Keep the chain alive even if this flush throws
-    uploadChainRef.current = chained.catch(() => {});
-    return chained;
-  }, [selection.scanAll]);
-  const doUploadRef = useRef(doUpload);
-  doUploadRef.current = doUpload;
+    })();
+    savingRef.current = run;
+    return run;
+  }, [selection.status, needsConditionChoice, markUnsaved]);
+  const saveQueuedRef = useRef(saveQueued);
+  saveQueuedRef.current = saveQueued;
 
-  // Mark a path dirty and reset the debounce timer
-  const scheduleUpload = useCallback((targetPath: string) => {
-    dirtyPathsRef.current.add(targetPath);
-    setPendingUpload(true);
-    if (uploadTimerRef.current) clearTimeout(uploadTimerRef.current);
-    uploadTimerRef.current = setTimeout(doUpload, DEBOUNCE_MS);
-  }, [doUpload]);
+  const queueSave = useCallback((item: QueuedScan) => {
+    queueRef.current.push(item);
+    setPendingCount(queueRef.current.length);
+    // A save already running picks this up; otherwise wait a moment so quick scans go together
+    if (!savingRef.current && !saveTimerRef.current) {
+      saveTimerRef.current = setTimeout(() => void saveQueuedRef.current(), SAVE_DELAY_MS);
+    }
+  }, []);
 
-  // Shared update logic — works for both single-platform and scan-all
-  const applyUpdate = useCallback(async (
-    awb: string,
-    targetPath: string,
-    entry: MasterEntry,
-    idx: number,
-  ) => {
-    const row = entry.rows[idx];
-    // The scanned text (e.g. an Amazon barcode with a padding zero + check digit) found
-    // this row, but it is NOT the row's real AWB — every write below must key off the
-    // row's own stored AWB instead, or the fresh-file re-lookup in doUpload (plain exact
-    // match, no leniency) silently fails to find the row again and nothing gets merged in.
-    const canonicalAwb = resolveCanonicalAwb(row, awb);
+  // Closing the page with scans still waiting would lose them: ask first
+  useEffect(() => {
+    if (!pendingCount) return;
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [pendingCount]);
+  useEffect(() => () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); }, []);
+
+  // ── One matched order ─────────────────────────────────────────────────────
+  const applyMatch = useCallback((code: string, m: ScanMatch) => {
+    const canonicalAwb = m.awb || code;
     const key = canonicalAwb.toLowerCase();
-    const previousStatus = getField(row, "status") || "—";
 
     // Return lock: once an AWB has been scanned and marked good/bad, it can never be re-scanned
     // to any other status — the condition call is final.
-    const lockedCondition = lockedReturnAwbsRef.current.get(key);
-    if (lockedCondition) {
+    if (m.returnLocked) {
       errorBeep(); vibrate(30); flash("error");
-      setReturnLockConflict({ awb: canonicalAwb, condition: lockedCondition });
-      const r: ScanResult = { id: `${Date.now()}-${awb}`, awb, timestamp: new Date(), success: false, error: `Return locked — already marked ${lockedCondition}` };
-      recordResult(r);
+      setReturnLockConflict({ awb: canonicalAwb, condition: m.returnLocked });
+      recordResult({ id: `${Date.now()}-${code}`, awb: code, timestamp: new Date(), success: false, error: `Return locked — already marked ${m.returnLocked}` });
       return;
     }
 
     // Manifest lock: once a manifest is locked, NO status change is allowed from the scanner —
     // from any status to any status. Only an Excel upload in the report app can change these orders.
-    if (lockedAwbsRef.current.has(key)) {
+    if (m.manifestLocked) {
       errorBeep(); vibrate(30); flash("error");
-      setPickupConflict({ awb, company: entry.company.name, platform: entry.platform.name });
-      toast.error("Manifest is locked", { description: `AWB ${awb} — status can only be changed by an Excel upload` });
-      const r: ScanResult = { id: `${Date.now()}-${awb}`, awb, timestamp: new Date(), success: false, error: "Manifest locked — no status change allowed" };
-      recordResult(r);
+      setPickupConflict({ awb: code, company: m.companyName, platform: m.platformName });
+      toast.error("Manifest is locked", { description: `AWB ${code} — status can only be changed by an Excel upload` });
+      recordResult({ id: `${Date.now()}-${code}`, awb: code, timestamp: new Date(), success: false, error: "Manifest locked — no status change allowed" });
       return;
     }
-    const orderId = getField(row, "order_id") || getField(row, "orderId") || getField(row, "Order ID") || "";
-    const productName = getField(row, "product_name") || getField(row, "productName") || getField(row, "Product Name") || getField(row, "product") || "";
 
-    const statusApplied = setField(row, "status", selection.status);
-    // Return sessions have already picked good/bad up front (scanning is gated on it), so the
-    // condition can be stamped on the row in the same pass — no per-scan pause to wait for it.
-    const updated = needsConditionChoice
-      ? setField(statusApplied, 'return_condition', sessionReturnCondition!)
-      : statusApplied;
-    const newRows = entry.rows.slice();
-    newRows[idx] = updated;
-    entry.rows = newRows;
-
-    // Track this row so doUpload merges only our changes into a fresh file read
-    if (!pendingRowsRef.current.has(targetPath)) pendingRowsRef.current.set(targetPath, new Map());
-    pendingRowsRef.current.get(targetPath)!.set(key, updated);
-
+    scannedRef.current.add(code.toLowerCase());
     scannedRef.current.add(key);
-    dispatch(updateRow({ path: targetPath, index: idx, row: updated }));
-    dispatch(markScanned({ path: targetPath, awb: key }));
-
     beep(); vibrate(50); flash("success");
+    recordResult({
+      id: `${Date.now()}-${code}`, awb: code, timestamp: new Date(), success: true,
+      orderInfo: { orderId: m.orderId, productName: m.productName, previousStatus: m.status || "—" },
+    });
+    const suffix = selection.scanAll ? ` · ${m.companyName} › ${m.platformName}` : "";
+    toast.success(`Marked as ${selection.status}`, { description: (m.productName || m.orderId || code) + suffix });
 
-    const r: ScanResult = { id: `${Date.now()}-${awb}`, awb, timestamp: new Date(), success: true, orderInfo: { orderId, productName, previousStatus } };
-    recordResult(r);
+    const item: QueuedScan = {
+      id: m.id, companyId: m.companyId, platformId: m.platformId, code, awb: canonicalAwb,
+      ...(needsConditionChoice && sessionReturnCondition ? { returnCondition: sessionReturnCondition } : {}),
+    };
+    if (!needsConditionChoice) { queueSave(item); return; }
 
-    const suffix = selection.scanAll ? ` · ${entry.company.name} › ${entry.platform.name}` : "";
-    toast.success(`Marked as ${selection.status}`, { description: (productName || orderId || awb) + suffix });
-
-    if (needsConditionChoice) {
-      // Write to panel's returns collection so the Returns page shows this scanned return.
-      // Keyed by AWB + wrapped in a transaction: this is the atomic gate that actually
-      // prevents the same AWB producing two return docs (e.g. two phones scanning the
-      // same package) — the in-memory lockedReturnAwbsRef check above is only a fast,
-      // possibly-stale pre-filter, not the source of truth.
-      const subOrderId = getField(row, "sub_order_id") || getField(row, "subOrderId") || getField(row, "Sub Order ID") || orderId || canonicalAwb;
-      const sku = getField(row, "sku") || getField(row, "SKU") || "";
-      const finalCondition: "good" | "bad" = sessionReturnCondition === "good" ? "good" : "bad";
-      const returnDocId = returnDocKey(canonicalAwb);
-      const returnDocRef = doc(returnsCollection, returnDocId);
-
-      runTransaction(db, async (tx) => {
-        const existing = await tx.get(returnDocRef);
-        if (existing.exists() && (existing.data() as { locked?: boolean }).locked) {
-          throw new ReturnAlreadyLockedError((existing.data() as { condition?: "good" | "bad" }).condition === "good" ? "good" : "bad");
-        }
-        tx.set(returnDocRef, {
-          id: returnDocId,
-          awb: canonicalAwb,
-          orderId: orderId || canonicalAwb,
-          subOrderId,
-          platformId: entry.platform.id,
-          companyId: entry.company.id,
-          productName,
-          sku,
-          returnDate: new Date().toISOString().split('T')[0],
-          condition: finalCondition,
-          addedToInventory: false,
-          addedToDeadStock: false,
-          notes: '',
-          createdAt: new Date().toISOString(),
-          locked: true,
-        });
-      }).then(() => {
-        lockedReturnAwbsRef.current.set(key, finalCondition);
-      }).catch((err) => {
-        if (err instanceof ReturnAlreadyLockedError) {
-          errorBeep(); vibrate(30);
-          lockedReturnAwbsRef.current.set(key, err.condition);
-          setReturnLockConflict({ awb, condition: err.condition });
-        } else {
-          toast.error("Failed to save return", { description: (err as Error).message });
-        }
+    // Return sessions also write the panel's returns collection so the Returns page shows this
+    // scanned return. Keyed by AWB + wrapped in a transaction: this is the atomic gate that
+    // prevents the same AWB producing two return docs (e.g. two phones scanning the same
+    // package) — the server's returnLocked answer above can be a moment old.
+    const orderId = m.orderId || canonicalAwb;
+    const finalCondition: "good" | "bad" = sessionReturnCondition === "good" ? "good" : "bad";
+    const returnDocId = returnDocKey(canonicalAwb);
+    const returnDocRef = doc(returnsCollection, returnDocId);
+    void track(runTransaction(db, async (tx) => {
+      const existing = await tx.get(returnDocRef);
+      if (existing.exists() && (existing.data() as { locked?: boolean }).locked) {
+        throw new ReturnAlreadyLockedError((existing.data() as { condition?: "good" | "bad" }).condition === "good" ? "good" : "bad");
+      }
+      tx.set(returnDocRef, {
+        id: returnDocId,
+        awb: canonicalAwb,
+        orderId,
+        subOrderId: m.subOrderId || orderId,
+        platformId: m.platformId,
+        companyId: m.companyId,
+        productName: m.productName,
+        sku: m.sku,
+        returnDate: new Date().toISOString().split('T')[0],
+        condition: finalCondition,
+        addedToInventory: false,
+        addedToDeadStock: false,
+        notes: '',
+        createdAt: new Date().toISOString(),
+        locked: true,
       });
-    }
-    scheduleUpload(targetPath);
-  }, [dispatch, flash, recordResult, scheduleUpload, selection.scanAll, selection.status, needsConditionChoice, sessionReturnCondition]);
+    }).then(() => {
+      queueSave(item);
+    }).catch((err) => {
+      if (err instanceof ReturnAlreadyLockedError) {
+        // Another phone recorded it first: its condition stands, this scan changes nothing
+        errorBeep(); vibrate(30);
+        setCounts((c) => ({ ...c, ok: Math.max(0, c.ok - 1) }));
+        recordResult({ id: `${Date.now()}-${code}`, awb: code, timestamp: new Date(), success: false, error: `Return locked — already marked ${err.condition}` });
+        setReturnLockConflict({ awb: canonicalAwb, condition: err.condition });
+      } else {
+        // The status is still saved; only the Returns page record failed
+        queueSave(item);
+        toast.error("Failed to save return", { description: (err as Error).message });
+      }
+    }));
+  }, [track, flash, recordResult, queueSave, selection.scanAll, selection.status, needsConditionChoice, sessionReturnCondition]);
 
   const handleDecode = useCallback(async (text: string) => {
     // Return sessions must have a batch condition chosen before any scan is processed
     if (needsConditionChoice && sessionReturnCondition === null) return;
 
-    const awb = text.trim();
-    if (!awb) return;
+    const code = text.trim();
+    if (!code) return;
 
     // Ignore QR codes that contain URLs — AWB numbers are never URLs
-    if (/^https?:\/\//i.test(awb)) return;
+    if (/^https?:\/\//i.test(code)) return;
 
-    const key = awb.toLowerCase();
+    const key = code.toLowerCase();
 
     // Silently drop repeated reads of the same barcode while it stays in frame
     const now = Date.now();
@@ -611,58 +332,47 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
 
     if (scannedRef.current.has(key)) {
       vibrate(30); flash("error");
-      const r: ScanResult = { id: `${Date.now()}-${awb}`, awb, timestamp: new Date(), success: false, warning: true, error: "Already scanned this session" };
-      recordResult(r);
-      toast.warning("Already scanned", { description: awb });
+      recordResult({ id: `${Date.now()}-${code}`, awb: code, timestamp: new Date(), success: false, warning: true, error: "Already scanned this session" });
+      toast.warning("Already scanned", { description: code });
       return;
     }
+    // The same code read twice while the server is still answering the first
+    if (lookingUpRef.current.has(key)) return;
 
-    // ── Scan-all: search across every loaded master file ──
-    if (selection.scanAll) {
-      const matches: Array<{ path: string; entry: MasterEntry; index: number }> = [];
-      allMastersRef.current.forEach((entry, p) => {
-        const idx = findRowByAwb(entry.rows, awb, { isAmazon: isAmazonPlatform(entry.platform.name) });
-        if (idx !== -1) matches.push({ path: p, entry, index: idx });
-      });
-
-      if (matches.length === 0) {
-        errorBeep(); vibrate(30); flash("error");
-        const r: ScanResult = { id: `${Date.now()}-${awb}`, awb, timestamp: new Date(), success: false, error: `Not found in any platform` };
-        recordResult(r);
-        toast.error("AWB not found", { description: `Searched ${allMastersRef.current.size} platforms` });
-        return;
-      }
-
-      if (matches.length === 1) {
-        await applyUpdate(awb, matches[0].path, matches[0].entry, matches[0].index);
-        return;
-      }
-
-      // Collision — multiple platforms have this AWB
-      vibrate(80);
-      setCollision({ awb, candidates: matches });
-      return;
-    }
-
-    // ── Single-platform ──
-    if (!rowsRef.current) return;
-    const idx = findRowByAwb(rowsRef.current, awb, { isAmazon: isAmazonPlatform(selection.platform?.name) });
-    if (idx === -1) {
+    lookingUpRef.current.add(key);
+    const t0 = performance.now();
+    let matches: ScanMatch[];
+    try {
+      const scope = selection.scanAll ? {} : { companyId: selection.company!.id, platformId: selection.platform!.id };
+      matches = (await track(findScan(code, scope))).matches;
+      console.info(`[scan] ${code} → ${matches.length} match(es) in ${Math.round(performance.now() - t0)} ms`);
+    } catch (e) {
+      const msg = (e as Error).message;
+      console.warn(`[scan] ${code} lookup failed after ${Math.round(performance.now() - t0)} ms:`, msg);
       errorBeep(); vibrate(30); flash("error");
-      const r: ScanResult = { id: `${Date.now()}-${awb}`, awb, timestamp: new Date(), success: false, error: `Not found in master file` };
-      recordResult(r);
-      toast.error("AWB not found", { description: `Scanned: ${awb}` });
+      recordResult({ id: `${Date.now()}-${code}`, awb: code, timestamp: new Date(), success: false, error: `${msg} Scan again.` });
+      toast.error("Could not check this scan", { description: msg });
+      recheckServer();
+      return;
+    } finally {
+      lookingUpRef.current.delete(key);
+    }
+
+    if (matches.length === 0) {
+      errorBeep(); vibrate(30); flash("error");
+      recordResult({
+        id: `${Date.now()}-${code}`, awb: code, timestamp: new Date(), success: false,
+        error: selection.scanAll ? "Not found in any platform" : "Not found in this platform",
+      });
+      toast.error("AWB not found", { description: `Scanned: ${code}` });
       return;
     }
-    // Wrap single-platform rows in a MasterEntry shape so applyUpdate can handle it uniformly
-    const singleEntry: MasterEntry = {
-      company: selection.company!,
-      platform: selection.platform!,
-      rows: rowsRef.current,
-    };
-    await applyUpdate(awb, path, singleEntry, idx);
-    rowsRef.current = singleEntry.rows; // applyUpdate mutates entry.rows
-  }, [applyUpdate, dispatch, flash, recordResult, path, selection, needsConditionChoice, sessionReturnCondition]);
+    if (matches.length === 1) { applyMatch(code, matches[0]); return; }
+
+    // Collision — the code matches orders on several platforms
+    vibrate(80);
+    setCollision({ code, matches });
+  }, [track, applyMatch, flash, recordResult, selection, needsConditionChoice, sessionReturnCondition]);
 
   const [manualAwb, setManualAwb] = useState("");
 
@@ -681,26 +391,20 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
   }, []);
   const { cameraError, hasTorch, torchOn, toggleTorch } = useScanner(videoRef, handleDecode, cameraOn);
 
-  const masterRowCount = selection.scanAll
-    ? (scanAllStatus ? `${scanAllStatus.loaded}/${scanAllStatus.total} files` : null)
-    : (rowsRef.current?.length ?? null);
-
   const { ok, fail, warn } = counts;
   const total = ok + fail + warn;
 
   const statusColor = STATUS_COLOR[selection.status] ?? { bg: "bg-white/10", text: "text-white/70", glow: "#ffffff" };
-  const scanning = !loadingMaster && !masterError && (!needsConditionChoice || sessionReturnCondition !== null);
 
-  // Hardware (TVS) scanner — works with the camera on or off. Scans that arrive
-  // before the screen is ready get a clear "not ready" instead of a false
-  // "not found" (scan-all would otherwise search only the files loaded so far).
-  const notReadyReason = loadingMaster
-    ? "Master file is still loading"
-    : masterError
-      ? masterError
-      : needsConditionChoice && sessionReturnCondition === null
-        ? "Choose Good or Damaged first"
-        : null;
+  // Scans need the office server; until it answers, say why instead of a false "not found"
+  const serverProblem = server.status === "disconnected"
+    ? "Server not connected"
+    : server.status === "checking"
+      ? "Connecting to the server…"
+      : null;
+  const notReadyReason = serverProblem
+    ?? (needsConditionChoice && sessionReturnCondition === null ? "Choose Good or Damaged first" : null);
+  const scanning = !notReadyReason;
   const notReadyRef = useRef<string | null>(notReadyReason);
   notReadyRef.current = notReadyReason;
   // Scans received from a hardware scanner this session — lets staff see it is working
@@ -715,6 +419,23 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
     handleDecode(code);
   }, [handleDecode]);
   useHardwareScanner(handleDeviceScan);
+
+  const handleDone = useCallback(async () => {
+    setExiting(true);
+    // A scan still being checked, or a return still being recorded, queues its save when it finishes
+    while (inFlightRef.current.size) await Promise.allSettled([...inFlightRef.current]);
+    if (!queueRef.current.length && !savingRef.current) { onExit(); return; }
+    await saveQueued();
+    // A batch that failed waits for its retry: try once more now
+    if (queueRef.current.length) await saveQueued();
+    if (queueRef.current.length) {
+      // Leaving now would drop scans that aren't saved yet
+      setExiting(false);
+      toast.error("Some scans aren't saved yet", { description: "Keep this screen open — saving retries automatically." });
+      return;
+    }
+    onExit();
+  }, [onExit, saveQueued]);
 
   return (
     <div className="flex h-dvh flex-col bg-[#080a0f]" onPointerDown={unlockAudio}>
@@ -735,9 +456,6 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
             {selection.scanAll
               ? "All Platforms"
               : `${selection.company?.name} · ${selection.platform?.name}`}
-            {masterRowCount !== null && (
-              <span className="ml-1.5 text-white/20">· {masterRowCount}{typeof masterRowCount === "number" ? " rows" : ""}</span>
-            )}
           </p>
           <div className="flex items-center gap-1.5 mt-0.5">
             <span
@@ -765,10 +483,15 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
                 {sessionReturnCondition}
               </button>
             )}
-            {(uploading || pendingUpload) && (
+            {(uploading || pendingCount > 0) && (
               <span className="flex items-center gap-1 text-[10px] text-sky-400">
                 <CloudUpload className="h-3 w-3 animate-pulse" />
-                {uploading ? 'syncing' : 'pending'}
+                {uploading ? 'saving' : 'waiting'}{pendingCount > 0 ? ` ${pendingCount}` : ''}
+              </span>
+            )}
+            {server.status === "disconnected" && (
+              <span className="flex items-center gap-1 text-[10px] font-semibold text-rose-400">
+                <WifiOff className="h-3 w-3" /> offline
               </span>
             )}
           </div>
@@ -816,14 +539,6 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
         )}
 
         <button
-          onClick={handleRefresh}
-          disabled={refreshing || loadingMaster}
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-white/5 text-white/40 hover:bg-white/10 hover:text-white active:scale-95 transition-all disabled:opacity-30"
-        >
-          <RefreshCw className={`h-4 w-4 ${refreshing ? "animate-spin" : ""}`} />
-        </button>
-
-        <button
           onClick={() => setShowLogs(true)}
           className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-white/5 text-white/40 hover:bg-white/10 hover:text-white active:scale-95 transition-all"
         >
@@ -864,35 +579,34 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
         {cameraOn && <ScanFrame active={scanning} glowColor={statusColor.glow} flashType={flashType} />}
 
         {/* Status overlay */}
-        {(loadingMaster || masterError || (cameraOn && cameraError)) && (
+        {(serverProblem || (cameraOn && cameraError)) && (
           <div className="absolute inset-0 flex items-center justify-center bg-black/60 backdrop-blur-sm">
             <div className="flex flex-col items-center gap-3 rounded-3xl bg-black/80 px-6 py-5 ring-1 ring-white/10">
-              {loadingMaster ? (
+              {server.status === "checking" ? (
                 <>
                   <Loader2 className="h-7 w-7 animate-spin text-white/60" />
-                  <p className="text-[13px] font-semibold text-white/70">
-                    {selection.scanAll && scanAllStatus
-                      ? `Loading files… ${scanAllStatus.loaded}/${scanAllStatus.total}`
-                      : "Loading master file…"}
-                  </p>
+                  <p className="text-[13px] font-semibold text-white/70">Connecting to the server…</p>
                 </>
-              ) : cameraOn && cameraError ? (
+              ) : server.status === "disconnected" ? (
+                <>
+                  <WifiOff className="h-7 w-7 text-rose-400" />
+                  <p className="text-[13px] font-semibold text-white/80">Server not connected</p>
+                  <p className="text-[11px] text-white/50 text-center max-w-[230px]">
+                    The office server isn't answering. Check the internet; scanning starts again by itself when it's back.
+                  </p>
+                  <button
+                    onClick={recheckServer}
+                    className="mt-1 rounded-xl bg-white/10 px-4 py-1.5 text-[12px] font-semibold text-white hover:bg-white/20 transition-colors"
+                  >
+                    Try now
+                  </button>
+                </>
+              ) : (
                 <>
                   <AlertTriangle className="h-7 w-7 text-rose-400" />
                   <p className="text-[13px] font-semibold text-white/80">Camera Error</p>
                   <p className="text-[11px] text-white/50 text-center max-w-[200px]">{cameraError}</p>
                   <p className="text-[10px] text-white/35 text-center">Allow camera permission and reload the page</p>
-                </>
-              ) : (
-                <>
-                  <AlertTriangle className="h-7 w-7 text-rose-400" />
-                  <p className="text-[13px] font-semibold text-white/80">{masterError}</p>
-                  <button
-                    onClick={handleRefresh}
-                    className="mt-1 rounded-xl bg-white/10 px-4 py-1.5 text-[12px] font-semibold text-white hover:bg-white/20 transition-colors"
-                  >
-                    Retry
-                  </button>
                 </>
               )}
             </div>
@@ -953,19 +667,8 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
           </div>
 
           <button
-            onClick={async () => {
-              if (!pendingUpload && !uploading) { onExit(); return; }
-              setExiting(true);
-              if (uploadTimerRef.current) { clearTimeout(uploadTimerRef.current); uploadTimerRef.current = null; }
-              await doUpload();
-              if (dirtyPathsRef.current.size > 0) {
-                // Leaving now would drop scans that aren't saved yet
-                setExiting(false);
-                toast.error("Some scans aren't saved yet", { description: "Keep this screen open — saving retries automatically." });
-                return;
-              }
-              onExit();
-            }}
+            onClick={handleDone}
+            disabled={exiting}
             className="w-full h-[48px] rounded-2xl bg-white/8 text-[15px] font-bold text-white/80 hover:bg-white/12 active:scale-[0.98] transition-all"
           >
             {exiting ? 'Saving…' : ok > 0 ? `Done · ${ok} updated` : "Done"}
@@ -1022,7 +725,7 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
       )}
 
       {/* ── One-time batch condition gate — asked once per return session, not per scan ── */}
-      {needsConditionChoice && sessionReturnCondition === null && !loadingMaster && !masterError && (
+      {needsConditionChoice && sessionReturnCondition === null && (
         <div className="absolute inset-0 z-50 flex items-end bg-black/70 backdrop-blur-sm">
           <div className="w-full rounded-t-3xl border-t border-white/10 bg-[#0d1117] px-5 pt-5 pb-[max(env(safe-area-inset-bottom),24px)]">
             <div className="mb-1 text-center">
@@ -1059,32 +762,29 @@ export function ScannerScreen({ selection, onExit }: { selection: SetupSelection
           <div className="w-full rounded-t-3xl border-t border-white/10 bg-[#0d1117] px-5 pt-5 pb-[max(env(safe-area-inset-bottom),24px)]">
             <div className="mb-4 text-center">
               <p className="text-[10px] font-semibold uppercase tracking-widest text-white/30">Multiple Matches</p>
-              <p className="mt-1 font-mono text-[18px] font-bold text-white">{collision.awb}</p>
+              <p className="mt-1 font-mono text-[18px] font-bold text-white">{collision.code}</p>
               <p className="mt-0.5 text-[12px] text-white/40">
-                Found in {collision.candidates.length} platforms — tap to update one
+                Found in {collision.matches.length} platforms — tap to update one
               </p>
             </div>
 
             <div className="mb-3 max-h-64 space-y-2 overflow-y-auto">
-              {collision.candidates.map((c, i) => {
-                const row = c.entry.rows[c.index];
-                const prod = getField(row, "productName") || getField(row, "product_name") || getField(row, "Product Name") || "";
-                const orderId = getField(row, "orderId") || getField(row, "order_id") || getField(row, "Order ID") || "";
-                const curStatus = getField(row, "status") || "—";
+              {collision.matches.map((m) => {
+                const curStatus = m.status || "—";
                 return (
                   <button
-                    key={i}
-                    onClick={async () => {
+                    key={`${m.companyId}_${m.platformId}_${m.id}`}
+                    onClick={() => {
                       setCollision(null);
-                      await applyUpdate(collision.awb, c.path, c.entry, c.index);
+                      applyMatch(collision.code, m);
                     }}
                     className="w-full flex items-center gap-3 rounded-2xl border border-white/8 bg-white/5 px-4 py-3 text-left transition-all hover:bg-white/10 active:scale-[0.98]"
                   >
                     <div className="flex-1 min-w-0">
                       <p className="text-[14px] font-semibold text-white">
-                        {c.entry.company.name} <span className="text-white/40">›</span> {c.entry.platform.name}
+                        {m.companyName} <span className="text-white/40">›</span> {m.platformName}
                       </p>
-                      <p className="mt-0.5 truncate text-[11px] text-white/40">{prod || orderId || "—"}</p>
+                      <p className="mt-0.5 truncate text-[11px] text-white/40">{m.productName || m.orderId || "—"}</p>
                     </div>
                     <span className="shrink-0 rounded-lg bg-white/8 px-2 py-1 text-[10px] font-medium capitalize text-white/50">
                       {curStatus}

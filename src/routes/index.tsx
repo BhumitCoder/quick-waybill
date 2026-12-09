@@ -5,7 +5,8 @@ import { Toaster } from "sonner";
 import { SetupScreen, type SetupSelection } from "@/components/SetupScreen";
 import { store } from "@/store";
 import { useTheme } from "@/hooks/useTheme";
-import { refreshOrdersBackend, watchOrdersBackend } from "@/lib/orderStore/backendSwitch";
+import { startServerLink } from "@/lib/scanApi";
+import { clearOldOrderCopies } from "@/lib/oldCacheCleanup";
 import { ScannerAuthProvider, useScannerAuth } from "@/lib/auth/session";
 import { LoginScreen, NoScannerAccess } from "@/components/LoginScreen";
 
@@ -86,9 +87,9 @@ function Gate() {
 function ScannerApp() {
   const [selection, setSelection] = useState<SetupSelection | null>(null);
 
-  // When orders move to new storage, use it from the next read/save on — no
-  // reload, so a scan session (and any scans still queued) carries on intact
-  useEffect(() => watchOrdersBackend(() => refreshOrdersBackend()), []);
+  // Every scan is checked and saved on the office server: follow its address and health
+  useEffect(() => startServerLink(), []);
+  useEffect(() => { void clearOldOrderCopies(); }, []);
 
   return (
     <>

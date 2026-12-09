@@ -1,6 +1,5 @@
 import { configureStore, createSlice, type PayloadAction } from "@reduxjs/toolkit";
 import { TypedUseSelectorHook, useDispatch, useSelector } from "react-redux";
-import type { MasterRow } from "@/lib/masterService";
 import type { Company, Platform } from "@/components/SetupScreen";
 
 const SETUP_KEY = "awb_setup_v1";
@@ -58,56 +57,11 @@ const setupSlice = createSlice({
   },
 });
 
-type MasterCacheEntry = {
-  rows: MasterRow[];
-  loadedAt: number;
-  scannedAwbs: string[];
-};
-
-type MasterState = {
-  cache: Record<string, MasterCacheEntry>;
-};
-
-const masterSlice = createSlice({
-  name: "master",
-  initialState: { cache: {} } as MasterState,
-  reducers: {
-    setMaster(state, action: PayloadAction<{ path: string; rows: MasterRow[] }>) {
-      const { path, rows } = action.payload;
-      const existing = state.cache[path];
-      state.cache[path] = {
-        rows,
-        loadedAt: Date.now(),
-        scannedAwbs: existing?.scannedAwbs ?? [],
-      };
-    },
-    updateRow(state, action: PayloadAction<{ path: string; index: number; row: MasterRow }>) {
-      const { path, index, row } = action.payload;
-      const entry = state.cache[path];
-      if (entry) entry.rows[index] = row;
-    },
-    markScanned(state, action: PayloadAction<{ path: string; awb: string }>) {
-      const { path, awb } = action.payload;
-      const entry = state.cache[path];
-      if (entry && !entry.scannedAwbs.includes(awb)) entry.scannedAwbs.push(awb);
-    },
-    clearScannedAwbs(state, action: PayloadAction<{ path: string }>) {
-      const entry = state.cache[action.payload.path];
-      if (entry) entry.scannedAwbs = [];
-    },
-    invalidate(state, action: PayloadAction<{ path: string }>) {
-      delete state.cache[action.payload.path];
-    },
-  },
-});
-
 export const { setCompany, setPlatform, setStatus, setScanAll, clearSetup } = setupSlice.actions;
-export const { setMaster, updateRow, markScanned, clearScannedAwbs, invalidate } = masterSlice.actions;
 
 export const store = configureStore({
   reducer: {
     setup: setupSlice.reducer,
-    master: masterSlice.reducer,
   },
   middleware: (getDefault) => getDefault({ serializableCheck: false }),
 });

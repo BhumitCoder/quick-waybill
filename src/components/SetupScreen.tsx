@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { getDocs } from "firebase/firestore";
 import {
   ScanLine, Building2, Layers, Sun, Moon,
-  CheckCircle2, AlertTriangle, Loader2, ChevronRight, Globe, RefreshCw, Camera, ScanBarcode,
+  CheckCircle2, Loader2, ChevronRight, Globe, Camera, ScanBarcode, WifiOff,
 } from "lucide-react";
 import { readScanInput, writeScanInput, type ScanInput } from "@/lib/scanInput";
 import { companiesCollection } from "@/lib/firebase";
-import { readMasterRows, masterPath } from "@/lib/masterService";
+import { recheckServer, useServerLink } from "@/lib/scanApi";
 import { Button } from "@/components/ui/button";
 import {
   Select, SelectContent, SelectItem,
@@ -15,13 +15,11 @@ import {
 import { InstallPrompt } from "./InstallPrompt";
 import { SignOutButton } from "@/components/LoginScreen";
 import { useTheme } from "@/hooks/useTheme";
-import { useBackgroundPrefetch, refreshAllFiles, isFailedPath } from "@/hooks/useBackgroundPrefetch";
 import {
   setCompany as setCompanyAction,
   setPlatform as setPlatformAction,
   setStatus as setStatusAction,
   setScanAll as setScanAllAction,
-  setMaster,
   useAppDispatch,
   useAppSelector,
 } from "@/store";
@@ -45,8 +43,6 @@ const STATUSES = [
   { id: "future",    label: "Future",    dot: "bg-indigo-400",  pill: "bg-indigo-50  border-indigo-200  text-indigo-700  dark:bg-indigo-500/10 dark:border-indigo-500/30 dark:text-indigo-400"  },
 ] as const;
 
-type PrefetchStatus = "idle" | "loading" | "ready" | "error";
-
 export function SetupScreen({ onStart }: { onStart: (s: SetupSelection) => void }) {
   const { isDark, toggle } = useTheme();
   const dispatch = useAppDispatch();
@@ -55,19 +51,14 @@ export function SetupScreen({ onStart }: { onStart: (s: SetupSelection) => void 
   const [companies, setCompanies] = useState<Company[]>([]);
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
-  const [prefetch, setPrefetch] = useState<PrefetchStatus>("idle");
-  const [starting, setStarting] = useState(false);
-  const [refreshingFiles, setRefreshingFiles] = useState(false);
+  const server = useServerLink();
   // Server render has no localStorage — start from the default and load the
   // saved choice after hydration so server and client markup match
   const [scanInput, setScanInput] = useState<ScanInput>("camera");
   useEffect(() => { setScanInput(readScanInput()); }, []);
   const chooseScanInput = (v: ScanInput) => { setScanInput(v); writeScanInput(v); };
-  const pendingRef = useRef<Promise<void> | null>(null);
 
   const { companyId, platformId, status, scanAll } = setup;
-
-  const bgPrefetch = useBackgroundPrefetch(companies, scanAll);
 
   useEffect(() => {
     getDocs(companiesCollection)
@@ -85,36 +76,9 @@ export function SetupScreen({ onStart }: { onStart: (s: SetupSelection) => void 
   const platform = company?.platforms.find((p) => p.id === platformId) ?? setup.platformSnapshot ?? undefined;
   const canStart = !!status && (scanAll || (!!company && !!platform));
 
-  const cachedEntry = useAppSelector((s) =>
-    company && platform ? s.master.cache[masterPath(company.id, platform.id)] : undefined
-  );
-
-  useEffect(() => {
-    if (!company || !platform) { setPrefetch("idle"); return; }
-    if (cachedEntry) { setPrefetch("ready"); return; }
-    setPrefetch("loading");
-    let cancelled = false;
-    const path = masterPath(company.id, platform.id);
-    const p = (async () => {
-      try {
-        const rows = await readMasterRows(path);
-        if (cancelled) return;
-        dispatch(setMaster({ path, rows }));
-        if (!cancelled) setPrefetch("ready");
-      } catch {
-        if (!cancelled) setPrefetch("error");
-      }
-    })();
-    pendingRef.current = p;
-    return () => { cancelled = true; };
-  }, [company?.id, platform?.id, !!cachedEntry, dispatch]);
-
-  const handleStart = async () => {
-    if (!canStart || starting) return;
-    if (!scanAll && prefetch === "loading" && pendingRef.current) {
-      setStarting(true);
-      try { await pendingRef.current; } finally { setStarting(false); }
-    }
+  // Nothing to download first: every scan is looked up on the office server
+  const handleStart = () => {
+    if (!canStart) return;
     onStart({
       company: scanAll ? null : company!,
       platform: scanAll ? null : platform!,
@@ -138,65 +102,12 @@ export function SetupScreen({ onStart }: { onStart: (s: SetupSelection) => void 
           <p className="text-[17px] font-bold leading-none tracking-tight">AWB Scanner</p>
           <p className="mt-0.5 text-[11px] text-muted-foreground">Bulk status updates</p>
         </div>
-        <Button
-          variant="ghost"
-          size="icon"
-          title="Refresh all files"
-          disabled={refreshingFiles || bgPrefetch.total > 0 && !bgPrefetch.done}
-          onClick={async () => {
-            if (!companies.length) return;
-            setRefreshingFiles(true);
-            try { await refreshAllFiles(companies, dispatch); }
-            finally { setRefreshingFiles(false); }
-          }}
-          className="h-9 w-9 rounded-xl text-muted-foreground"
-        >
-          <RefreshCw className={`h-[17px] w-[17px] ${refreshingFiles ? "animate-spin" : ""}`} />
-        </Button>
         <Button variant="ghost" size="icon" onClick={toggle} className="h-9 w-9 rounded-xl text-muted-foreground">
           {isDark ? <Sun className="h-[18px] w-[18px]" /> : <Moon className="h-[18px] w-[18px]" />}
         </Button>
         <InstallPrompt />
         <SignOutButton />
       </header>
-
-      {/* ── Background prefetch progress banner ── */}
-      {(() => {
-        if (!scanAll) return null; // only Scan All pre-loads every platform's file
-        const allPaths = companies.flatMap(c => c.platforms.map(p => masterPath(c.id, p.id)));
-        const totalPlatforms = allPaths.length;
-        if (totalPlatforms === 0) return null;
-        if (!bgPrefetch.done && bgPrefetch.total > 0) {
-          const displayLoaded = Math.min(bgPrefetch.loaded, totalPlatforms);
-          return (
-            <div className="mx-5 mb-1 flex items-center gap-2.5 rounded-2xl bg-primary/8 px-3.5 py-2.5">
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
-              <span className="flex-1 text-[12px] font-medium text-primary">
-                Pre-loading files… {displayLoaded}/{totalPlatforms}
-              </span>
-              <div className="h-1.5 w-24 overflow-hidden rounded-full bg-primary/20">
-                <div
-                  className="h-full rounded-full bg-primary transition-all duration-500"
-                  style={{ width: `${(displayLoaded / totalPlatforms) * 100}%` }}
-                />
-              </div>
-            </div>
-          );
-        }
-        if (bgPrefetch.done) {
-          // Count successful files (exclude permanently-failed paths)
-          const readyCount = allPaths.filter(p => !isFailedPath(p)).length;
-          return (
-            <div className="mx-5 mb-1 flex items-center gap-2 rounded-2xl bg-emerald-500/8 px-3.5 py-2">
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-              <span className="text-[12px] font-medium text-emerald-600 dark:text-emerald-400">
-                All {readyCount} files ready — scanning is instant
-              </span>
-            </div>
-          );
-        }
-        return null;
-      })()}
 
       {/* ── Scrollable body ── */}
       <div className="flex-1 overflow-y-auto px-5 pb-4 space-y-5">
@@ -355,38 +266,30 @@ export function SetupScreen({ onStart }: { onStart: (s: SetupSelection) => void 
 
       {/* ── Bottom CTA ── */}
       <div className="border-t border-border/50 bg-background px-5 pt-3 pb-[max(env(safe-area-inset-bottom),20px)]">
-        {/* Prefetch pill */}
+        {/* Office server: every scan is checked there */}
         <div className="mb-2.5 flex h-5 items-center justify-center gap-1.5">
-          {scanAll && canStart && (
-            <><Globe className="h-3 w-3 text-primary" />
-            <span className="text-[11px] font-medium text-primary">All platforms — files load on start</span></>
-          )}
-          {!scanAll && canStart && prefetch === "loading" && (
-            <><Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />
-            <span className="text-[11px] text-muted-foreground">Loading master file…</span></>
-          )}
-          {!scanAll && canStart && prefetch === "ready" && (
+          {server.status === "connected" && (
             <><CheckCircle2 className="h-3 w-3 text-emerald-500" />
-            <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">Master file ready</span></>
+            <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">Server connected</span></>
           )}
-          {!scanAll && canStart && prefetch === "error" && (
-            <><AlertTriangle className="h-3 w-3 text-amber-500" />
-            <span className="text-[11px] text-amber-600 dark:text-amber-400">File not found — will retry on start</span></>
+          {server.status === "checking" && (
+            <><Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />
+            <span className="text-[11px] text-muted-foreground">Connecting to the server…</span></>
+          )}
+          {server.status === "disconnected" && (
+            <button type="button" onClick={recheckServer} className="flex items-center gap-1.5">
+              <WifiOff className="h-3 w-3 text-destructive" />
+              <span className="text-[11px] font-medium text-destructive">Server not connected — tap to check again</span>
+            </button>
           )}
         </div>
 
         <Button
           onClick={handleStart}
-          disabled={!canStart || loading || starting}
+          disabled={!canStart || loading}
           className="h-14 w-full rounded-2xl bg-gradient-to-br from-primary to-primary-glow text-[15px] font-bold tracking-wide shadow-glow transition-all active:scale-[0.98] disabled:from-muted disabled:to-muted disabled:text-muted-foreground disabled:shadow-none"
         >
-          {starting ? (
-            <><Loader2 className="mr-2 h-5 w-5 animate-spin" />Preparing…</>
-          ) : prefetch === "loading" && canStart ? (
-            <><Loader2 className="mr-2 h-4 w-4 animate-spin opacity-60" /><ScanLine className="mr-1.5 h-5 w-5" />Start Scanning</>
-          ) : (
-            <><ScanLine className="mr-2 h-5 w-5" />Start Scanning</>
-          )}
+          <ScanLine className="mr-2 h-5 w-5" />Start Scanning
         </Button>
       </div>
     </div>
