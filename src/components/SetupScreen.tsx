@@ -2,8 +2,10 @@ import { useEffect, useState } from "react";
 import { getDocs } from "firebase/firestore";
 import {
   ScanLine, Building2, Layers, Sun, Moon,
-  CheckCircle2, Loader2, ChevronRight, Globe, Camera, ScanBarcode, WifiOff,
+  CheckCircle2, Loader2, ChevronRight, Globe, Camera, ScanBarcode, WifiOff, Volume2, XCircle,
 } from "lucide-react";
+import { FAILURE_SOUNDS, SUCCESS_SOUNDS, readSound, writeSound, type SoundKind } from "@/lib/scanSounds";
+import { playSound, unlockAudio } from "@/lib/scanner";
 import { readScanInput, writeScanInput, type ScanInput } from "@/lib/scanInput";
 import { companiesCollection } from "@/lib/firebase";
 import { recheckServer, useServerLink } from "@/lib/scanApi";
@@ -57,6 +59,16 @@ export function SetupScreen({ onStart }: { onStart: (s: SetupSelection) => void 
   const [scanInput, setScanInput] = useState<ScanInput>("camera");
   useEffect(() => { setScanInput(readScanInput()); }, []);
   const chooseScanInput = (v: ScanInput) => { setScanInput(v); writeScanInput(v); };
+  // Scan sounds: tapping one plays it and keeps it on this phone
+  const [sounds, setSounds] = useState({ success: "beep", failure: "buzz" });
+  useEffect(() => { setSounds({ success: readSound("success").id, failure: readSound("failure").id }); }, []);
+  const chooseSound = (kind: SoundKind, id: string) => {
+    unlockAudio();
+    writeSound(kind, id);
+    setSounds((cur) => ({ ...cur, [kind]: id }));
+    const sound = (kind === "success" ? SUCCESS_SOUNDS : FAILURE_SOUNDS).find((x) => x.id === id);
+    if (sound) playSound(sound);
+  };
 
   const { companyId, platformId, status, scanAll } = setup;
 
@@ -255,6 +267,43 @@ export function SetupScreen({ onStart }: { onStart: (s: SetupSelection) => void 
               );
             })}
           </div>
+        </div>
+
+        {/* Scan sounds */}
+        <div>
+          <SectionLabel>Scan Sounds</SectionLabel>
+          <p className="-mt-1 mb-2 text-[11px] text-muted-foreground">Tap a sound to hear it. It is kept on this phone.</p>
+          {([
+            { kind: "success", title: "Scan OK", list: SUCCESS_SOUNDS, Icon: CheckCircle2, tint: "text-emerald-500" },
+            { kind: "failure", title: "Problem", list: FAILURE_SOUNDS, Icon: XCircle, tint: "text-rose-500" },
+          ] as const).map(({ kind, title, list, Icon, tint }) => (
+            <div key={kind} className="mb-2.5 last:mb-0">
+              <div className="mb-1.5 flex items-center gap-1.5 text-[12px] font-semibold text-foreground">
+                <Icon className={`h-3.5 w-3.5 ${tint}`} />{title}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {list.map(({ id, label }) => {
+                  const selected = sounds[kind] === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => chooseSound(kind, id)}
+                      aria-pressed={selected}
+                      className={`flex h-11 items-center gap-2 rounded-2xl border px-3 text-left text-[13px] font-semibold transition-all active:scale-[0.96] ${
+                        selected
+                          ? "border-primary bg-gradient-to-br from-primary to-primary-glow text-primary-foreground shadow-glow"
+                          : "border-border bg-card text-foreground"
+                      }`}
+                    >
+                      <Volume2 className={`h-4 w-4 shrink-0 ${selected ? "text-primary-foreground" : "text-muted-foreground"}`} />
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
         </div>
 
         {fetchError && (

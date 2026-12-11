@@ -1,3 +1,5 @@
+import { readSound, type SoundChoice, type SoundKind } from "./scanSounds";
+
 let audioCtx: AudioContext | null = null;
 let unlocked = false;
 
@@ -30,29 +32,50 @@ export function unlockAudio() {
   }
 }
 
-export function beep(freq = 1046, durationMs = 100) {
+/** Play one of the scan sounds (also used to try a sound on the setup screen). */
+export function playSound(sound: SoundChoice) {
   try {
     const ctx = getCtx();
     if (ctx.state === "suspended") ctx.resume().catch(() => {});
-
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-
-    osc.type = "square";
-    osc.frequency.value = freq;
-
-    gain.gain.setValueAtTime(0, ctx.currentTime);
-    gain.gain.linearRampToValueAtTime(0.25, ctx.currentTime + 0.005);
-    gain.gain.setValueAtTime(0.25, ctx.currentTime + durationMs / 1000 - 0.01);
-    gain.gain.linearRampToValueAtTime(0, ctx.currentTime + durationMs / 1000);
-
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(ctx.currentTime);
-    osc.stop(ctx.currentTime + durationMs / 1000 + 0.01);
+    const t0 = ctx.currentTime + 0.01;
+    for (const tone of sound.tones) {
+      const start = t0 + tone.at / 1000;
+      const end = start + tone.ms / 1000;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = tone.wave;
+      osc.frequency.setValueAtTime(tone.freq, start);
+      if (tone.to) osc.frequency.exponentialRampToValueAtTime(tone.to, end);
+      // Sine tones sound quieter than square/sawtooth at the same level
+      const level = tone.wave === "sine" || tone.wave === "triangle" ? 0.4 : 0.25;
+      gain.gain.setValueAtTime(0, start);
+      gain.gain.linearRampToValueAtTime(level, start + 0.005);
+      if (tone.ring) {
+        gain.gain.exponentialRampToValueAtTime(0.001, end);
+      } else {
+        gain.gain.setValueAtTime(level, Math.max(start + 0.005, end - 0.01));
+        gain.gain.linearRampToValueAtTime(0, end);
+      }
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(end + 0.01);
+    }
   } catch {
     /* ignore */
   }
+}
+
+const play = (kind: SoundKind) => playSound(readSound(kind));
+
+/** A good scan: the phone's chosen success sound. */
+export function beep() {
+  play("success");
+}
+
+/** A problem (not found, locked, server error…): the phone's chosen failure sound. */
+export function errorBeep() {
+  play("failure");
 }
 
 export function vibrate(ms = 50) {
@@ -61,9 +84,4 @@ export function vibrate(ms = 50) {
   } catch {
     /* ignore */
   }
-}
-
-export function errorBeep() {
-  beep(280, 180);
-  setTimeout(() => beep(220, 180), 210);
 }
